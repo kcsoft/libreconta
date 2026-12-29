@@ -1,0 +1,14 @@
+node_modules
+apps/web/node_modules
+apps/web/dist
+apps/web/dist-static
+apps/desktop
+data
+dist
+tests
+.git
+.gitignore
+*.log
+*.db
+*.db-wal
+*.db-shm

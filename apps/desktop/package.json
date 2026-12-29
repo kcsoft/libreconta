@@ -1,0 +1,16 @@
+{
+  "name": "libreconta-desktop",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:sidecar": "bun build ../../packages/app-server/src/cli.ts --compile --outfile src-tauri/binaries/libreconta-server-aarch64-apple-darwin",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "bun run build:sidecar && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.3.0"
+  }
+}

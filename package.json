@@ -1,0 +1,23 @@
+{
+  "name": "libreconta",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "import-saga": "bun run packages/dbf-import/src/cli.ts",
+    "dev:server": "bun run packages/app-server/src/cli.ts",
+    "dev:web": "cd apps/web && bun run dev",
+    "build:web": "cd apps/web && bun run build",
+    "build:static": "cd apps/web && bun run build:static",
+    "preview:static": "cd apps/web && bun run preview:static",
+    "dev:desktop": "cd apps/desktop && bun run dev",
+    "build:desktop": "cd apps/desktop && bun run build"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@libreconta/contracts": ["./packages/contracts/src/index.ts"],
+      "@libreconta/shared": ["./packages/shared/src/index.ts"],
+      "@libreconta/db/browser": ["./packages/db/src/browser.ts"],
+      "@libreconta/db": ["./packages/db/src/index.ts"],
+      "@libreconta/dbf-import": ["./packages/dbf-import/src/index.ts"],
+      "@libreconta/domain-master": ["./packages/domain-master/src/index.ts"],
+      "@libreconta/domain-accounting": ["./packages/domain-accounting/src/index.ts"],
+      "@libreconta/domain-inventory": ["./packages/domain-inventory/src/index.ts"],
+      "@libreconta/domain-payroll": ["./packages/domain-payroll/src/index.ts"],
+      "@libreconta/domain-fiscal": ["./packages/domain-fiscal/src/index.ts"],
+      "@libreconta/reporting": ["./packages/reporting/src/index.ts"],
+      "@libreconta/app-server": ["./packages/app-server/src/index.ts"]
+    }
+  },
+  "include": ["packages/**/*.ts", "tests/**/*.ts"]
+}

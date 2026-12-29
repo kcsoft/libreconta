@@ -1,0 +1,39 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    image: libreconta-api:latest
+    restart: unless-stopped
+    environment:
+      LIBRECONTA_HOST: "0.0.0.0"
+      LIBRECONTA_PORT: "4310"
+      LIBRECONTA_DATA_DIR: "/data"
+      LIBRECONTA_ADMIN_PASSWORD: "${LIBRECONTA_ADMIN_PASSWORD:-}"
+      LIBRECONTA_ALLOWED_ORIGINS: "${LIBRECONTA_ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}"
+    volumes:
+      - libreconta_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4310/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    image: libreconta-web:latest
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${LIBRECONTA_WEB_PORT:-8080}:80"
+
+volumes:
+  libreconta_data:
+    driver: local

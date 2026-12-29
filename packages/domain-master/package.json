@@ -1,0 +1,11 @@
+{
+  "name": "@libreconta/domain-master",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@libreconta/shared": "workspace:*",
+    "@libreconta/db": "workspace:*"
+  }
+}
