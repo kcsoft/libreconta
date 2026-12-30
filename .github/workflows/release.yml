@@ -1,0 +1,206 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64 (dmg)
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            bun_target: bun-darwin-arm64
+            exe_ext: ""
+            artifact_kind: dmg
+            artifact_arch: macos-arm64
+
+          - label: macOS x64 (dmg)
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            bun_target: bun-darwin-x64
+            exe_ext: ""
+            artifact_kind: dmg
+            artifact_arch: macos-x64
+
+          - label: Linux x64 (deb)
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            bun_target: bun-linux-x64
+            exe_ext: ""
+            artifact_kind: deb
+            artifact_arch: linux-amd64
+
+          - label: Windows x64 (zip)
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bun_target: bun-windows-x64
+            exe_ext: ".exe"
+            artifact_kind: zip
+            artifact_arch: windows-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: ${{ matrix.rust_target }}
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER=$(bun -e 'const c = await Bun.file("apps/desktop/src-tauri/tauri.conf.json").json(); console.log(c.version);')
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync version into Tauri config
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bun -e '
+            const v = process.env.RELEASE_VERSION;
+            const confPath = "apps/desktop/src-tauri/tauri.conf.json";
+            const conf = await Bun.file(confPath).json();
+            conf.version = v;
+            await Bun.write(confPath, JSON.stringify(conf, null, 2) + "\n");
+
+            const cargoPath = "apps/desktop/src-tauri/Cargo.toml";
+            const cargo = await Bun.file(cargoPath).text();
+            await Bun.write(cargoPath, cargo.replace(/^version = ".*"$/m, `version = "${v}"`));
+          '
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build server sidecar
+        shell: bash
+        run: |
+          mkdir -p apps/desktop/src-tauri/binaries
+          OUT="apps/desktop/src-tauri/binaries/libreconta-server-${{ matrix.rust_target }}${{ matrix.exe_ext }}"
+          bun build packages/app-server/src/cli.ts \
+            --compile \
+            --target=${{ matrix.bun_target }} \
+            --outfile "${OUT}"
+          if [[ "${{ matrix.exe_ext }}" == "" ]]; then
+            chmod +x "${OUT}"
+          fi
+
+      - name: Build desktop app (macOS DMG)
+        if: matrix.artifact_kind == 'dmg'
+        working-directory: apps/desktop
+        run: bun run tauri build --target ${{ matrix.rust_target }} --bundles dmg
+
+      - name: Build desktop app (Linux DEB)
+        if: matrix.artifact_kind == 'deb'
+        working-directory: apps/desktop
+        run: bun run tauri build --target ${{ matrix.rust_target }} --bundles deb
+
+      - name: Build desktop app (Windows portable EXE)
+        if: matrix.artifact_kind == 'zip'
+        working-directory: apps/desktop
+        run: bun run tauri build --target ${{ matrix.rust_target }} --no-bundle
+
+      - name: Package release asset (Unix)
+        if: matrix.artifact_kind != 'zip'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p release-assets
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/${{ matrix.artifact_kind }}"
+          SRC=$(find "${BUNDLE_DIR}" -maxdepth 1 -name "*.${{ matrix.artifact_kind }}" | head -n 1)
+          if [[ -z "${SRC}" ]]; then
+            echo "No .${{ matrix.artifact_kind }} found in ${BUNDLE_DIR}" >&2
+            exit 1
+          fi
+          cp "${SRC}" "release-assets/LibreConta-${RELEASE_VERSION}-${{ matrix.artifact_arch }}.${{ matrix.artifact_kind }}"
+
+      - name: Package release asset (Windows ZIP)
+        if: matrix.artifact_kind == 'zip'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path staging/LibreConta, release-assets | Out-Null
+          Copy-Item "apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/libreconta-desktop.exe" "staging/LibreConta/LibreConta.exe"
+          Copy-Item "apps/desktop/src-tauri/binaries/libreconta-server-${{ matrix.rust_target }}.exe" "staging/LibreConta/libreconta-server.exe"
+          Compress-Archive -Path "staging/LibreConta" -DestinationPath "release-assets/LibreConta-$($env:RELEASE_VERSION)-${{ matrix.artifact_arch }}.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.artifact_arch }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

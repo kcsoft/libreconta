@@ -51,14 +51,16 @@ fn generate_ipc_secret() -> String {
 }
 
 fn locate_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "libreconta-server.exe"
+    } else {
+        "libreconta-server"
+    };
+
     // 1. Next to the packaged executable (macOS .app/Contents/MacOS/libreconta-server or Linux/Windows)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let direct = dir.join(if cfg!(windows) {
-                "libreconta-server.exe"
-            } else {
-                "libreconta-server"
-            });
+            let direct = dir.join(bin_name);
             if direct.exists() {
                 return Some(direct);
             }
@@ -66,16 +68,17 @@ fn locate_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
     }
     // 2. Bundled resource directory fallback
     if let Ok(res_dir) = app.path().resource_dir() {
-        let candidate = res_dir.join("binaries").join("libreconta-server");
+        let candidate = res_dir.join("binaries").join(bin_name);
         if candidate.exists() {
             return Some(candidate);
         }
     }
     // 3. Development fallback inside src-tauri/binaries/
     let target_triple = option_env!("TAURI_ENV_TARGET_TRIPLE").unwrap_or("aarch64-apple-darwin");
+    let dev_ext = if cfg!(windows) { ".exe" } else { "" };
     let dev_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("binaries")
-        .join(format!("libreconta-server-{target_triple}"));
+        .join(format!("libreconta-server-{target_triple}{dev_ext}"));
     if dev_bin.exists() {
         return Some(dev_bin);
     }
@@ -91,12 +94,19 @@ fn spawn_sidecar(app: &tauri::AppHandle, port: u16, ipc_secret: &str) -> Option<
     let _ = std::fs::create_dir_all(&data_dir);
 
     let bin = locate_sidecar_binary(app)?;
-    Command::new(bin)
-        .env("LIBRECONTA_DATA_DIR", data_dir)
+    let mut cmd = Command::new(bin);
+    cmd.env("LIBRECONTA_DATA_DIR", data_dir)
         .env("LIBRECONTA_PORT", port.to_string())
-        .env("LIBRECONTA_IPC_SECRET", ipc_secret)
-        .spawn()
-        .ok()
+        .env("LIBRECONTA_IPC_SECRET", ipc_secret);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn().ok()
 }
 
 #[tauri::command]
