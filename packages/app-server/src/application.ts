@@ -1530,7 +1530,8 @@ export class LibreContaApplication {
         this.assertAccess(actor, companyCod);
         const parsed = parseUblInvoiceXml(cmd.payload.xml);
         const lines = parsed.lines.map((l) => {
-          const base = Number(l.cantitate) * Number(l.pret_unita);
+          const discPct = Number(l.discount_pct || 0);
+          const base = Number(l.cantitate) * Number(l.pret_unita) * (1 - discPct / 100);
           const vat = (base * Number(l.tva_art)) / 100;
           return {
             cod: l.cod,

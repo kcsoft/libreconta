@@ -184,6 +184,7 @@ export interface EFacturaHistoryRow {
 
 export interface ParsedUblInvoice {
   nr: string;
+  documentType: "Invoice" | "CreditNote";
   issueDate: string;
   dueDate: string;
   currency: string;
@@ -196,6 +197,7 @@ export interface ParsedUblInvoice {
     cantitate: string;
     pret_unita: string;
     tva_art: string;
+    discount_pct: string;
   }>;
 }
 
@@ -268,37 +270,206 @@ export class EFacturaHistoryRepo {
   }
 }
 
-/** Parse a CIUS-RO UBL 2.1 XML invoice received from SPV for preview & purchase import. */
-export function parseUblInvoiceXml(xml: string): ParsedUblInvoice {
-  const tag = (src: string, name: string) =>
-    src.match(new RegExp(`<[^>]*:?${name}[^>]*>([^<]+)</[^>]*:?${name}>`, "i"))?.[1]?.trim() ?? "";
+const UNECE_TO_RO_UM: Record<string, string> = {
+  H87: "BUC",
+  C62: "BUC",
+  EA: "BUC",
+  NAR: "BUC",
+  PCE: "BUC",
+  XPP: "BUC",
+  KGM: "KG",
+  GRM: "G",
+  TNE: "TO",
+  LTR: "L",
+  MLT: "ML",
+  MTR: "M",
+  CMT: "CM",
+  MMT: "MM",
+  KMT: "KM",
+  MTK: "MP",
+  MTQ: "MC",
+  HUR: "ORE",
+  DAY: "ZILE",
+  MON: "LUNI",
+  ANN: "ANI",
+  SET: "SET",
+  XPK: "PAC",
+  PK: "PAC",
+  XBX: "CUT",
+  BX: "CUT",
+  XCT: "BAX",
+  CT: "BAX",
+  KWH: "KWH",
+  MWH: "MWH",
+  E48: "SERV",
+  LS: "LS",
+};
 
-  const supplierBlock = xml.match(/<cac:AccountingSupplierParty>([\s\S]*?)<\/cac:AccountingSupplierParty>/i)?.[1] ?? "";
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function mapUneceUnitCode(unitCode: string): string {
+  const clean = unitCode.trim().toUpperCase();
+  if (!clean) return "BUC";
+  return UNECE_TO_RO_UM[clean] ?? clean;
+}
+
+/** Parse a CIUS-RO UBL 2.1 XML Invoice or CreditNote received from SPV for preview & purchase import. */
+export function parseUblInvoiceXml(xml: string): ParsedUblInvoice {
+  const tagWithAttrs = (src: string, name: string): { attrs: string; value: string } | null => {
+    const m = src.match(
+      new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${name}(\\s[^>]*)?>([^<]*)</(?:[a-zA-Z0-9_-]+:)?${name}\\s*>`, "i")
+    );
+    if (!m) return null;
+    return { attrs: m[1] ?? "", value: decodeXmlEntities((m[2] ?? "").trim()) };
+  };
+
+  const tag = (src: string, name: string): string => tagWithAttrs(src, name)?.value ?? "";
+
+  // Strip UBLExtensions so embedded signature/extension IDs are never confused with invoice fields
+  const cleanXml = xml.replace(
+    /<(?:[a-zA-Z0-9_-]+:)?UBLExtensions(?:\s[^>]*)?>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?UBLExtensions\s*>/gi,
+    ""
+  );
+
+  // Root-level scalar header fields appear before the first <cac:...> aggregate block in UBL 2.1
+  const firstCacIdx = cleanXml.search(/<(?:[a-zA-Z0-9_-]+:)?(?:AccountingSupplierParty|AccountingCustomerParty|OrderReference|BillingReference|ContractDocumentReference|AdditionalDocumentReference|InvoicePeriod|Delivery|PaymentMeans|PaymentTerms|AllowanceCharge|TaxTotal|LegalMonetaryTotal|InvoiceLine|CreditNoteLine)\b/i);
+  const headerXml = firstCacIdx > 0 ? cleanXml.slice(0, firstCacIdx) : cleanXml;
+
+  const isCreditNoteRoot = /<(?:[a-zA-Z0-9_-]+:)?CreditNote(?:\s|>)/i.test(headerXml);
+  const docTypeCode = tag(headerXml, "CreditNoteTypeCode") || tag(headerXml, "InvoiceTypeCode");
+  const isCreditNote = isCreditNoteRoot || docTypeCode === "381";
+
+  const supplierBlock =
+    cleanXml.match(
+      /<(?:[a-zA-Z0-9_-]+:)?AccountingSupplierParty(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?AccountingSupplierParty\s*>/i
+    )?.[1] ?? "";
+
   const lines: ParsedUblInvoice["lines"] = [];
-  const lineRe = /<cac:InvoiceLine>([\s\S]*?)<\/cac:InvoiceLine>/gi;
+  const lineRe =
+    /<(?:[a-zA-Z0-9_-]+:)?(InvoiceLine|CreditNoteLine)(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?\1\s*>/gi;
   let m: RegExpExecArray | null;
   let idx = 1;
-  while ((m = lineRe.exec(xml)) !== null) {
-    const blk = m[1]!;
-    const name = tag(blk, "Name") || `Pozitie ${idx}`;
-    const qty = tag(blk, "InvoicedQuantity") || "1";
-    const price = tag(blk, "PriceAmount") || "0";
-    const vat = tag(blk, "Percent") || "19";
+  while ((m = lineRe.exec(cleanXml)) !== null) {
+    const lineTag = m[1]!.toLowerCase();
+    const blk = m[2]!;
+
+    const itemBlock =
+      blk.match(/<(?:[a-zA-Z0-9_-]+:)?Item(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Item\s*>/i)?.[1] ?? blk;
+    const priceBlock =
+      blk.match(/<(?:[a-zA-Z0-9_-]+:)?Price(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Price\s*>/i)?.[1] ?? blk;
+
+    const name = tag(itemBlock, "Name") || `Pozitie ${idx}`;
+
+    const qtyTag =
+      (lineTag === "creditnoteline"
+        ? tagWithAttrs(blk, "CreditedQuantity") ?? tagWithAttrs(blk, "InvoicedQuantity")
+        : tagWithAttrs(blk, "InvoicedQuantity") ?? tagWithAttrs(blk, "CreditedQuantity")) ?? null;
+
+    const rawQtyStr = qtyTag?.value || "1";
+    const unitCode = qtyTag?.attrs.match(/\bunitCode\s*=\s*["']([^"']+)["']/i)?.[1] ?? "";
+    const um = mapUneceUnitCode(unitCode);
+
+    const rawPrice = Decimal.from(tag(priceBlock, "PriceAmount") || "0");
+    const baseQtyStr = tag(priceBlock, "BaseQuantity");
+    const baseQty = baseQtyStr ? Decimal.from(baseQtyStr) : Decimal.from("1");
+    let unitPrice = baseQty.cmp(0) !== 0 && baseQty.cmp(1) !== 0 ? rawPrice.div(baseQty, 4) : rawPrice;
+
+    // Parse line-level AllowanceCharge blocks (excluding Price/AllowanceCharge which is already net in PriceAmount)
+    const blkWithoutPrice = blk.replace(
+      /<(?:[a-zA-Z0-9_-]+:)?Price(?:\s[^>]*)?>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?Price\s*>/gi,
+      ""
+    );
+    const acRe =
+      /<(?:[a-zA-Z0-9_-]+:)?AllowanceCharge(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?AllowanceCharge\s*>/gi;
+
+    let qtyDec = Decimal.from(rawQtyStr);
+    const absQty = qtyDec.cmp(0) < 0 ? Decimal.ZERO.sub(qtyDec) : qtyDec;
+    const gross = absQty.mul(unitPrice);
+
+    let netDiscount = Decimal.ZERO;
+    let allowanceCount = 0;
+    let singleFactor: string | null = null;
+    let acMatch: RegExpExecArray | null;
+    while ((acMatch = acRe.exec(blkWithoutPrice)) !== null) {
+      const acBlk = acMatch[1]!;
+      const isCharge = tag(acBlk, "ChargeIndicator").toLowerCase() === "true";
+      const amtStr = tag(acBlk, "Amount");
+      const factorStr = tag(acBlk, "MultiplierFactorNumeric");
+      let amt = Decimal.ZERO;
+      if (amtStr) {
+        amt = Decimal.from(amtStr);
+      } else if (factorStr && gross.cmp(0) !== 0) {
+        amt = gross.mul(Decimal.from(factorStr)).div("100", 4);
+      }
+      if (isCharge) {
+        netDiscount = netDiscount.sub(amt);
+      } else {
+        netDiscount = netDiscount.add(amt);
+        allowanceCount++;
+        singleFactor = factorStr || null;
+      }
+    }
+
+    const trimDecimalStr = (d: Decimal): string => {
+      const s = d.toString();
+      return s.includes(".") ? s.replace(/\.?0+$/, "") || "0" : s;
+    };
+
+    let discountPct = "0";
+    if (gross.cmp(0) > 0 && netDiscount.cmp(0) > 0) {
+      if (allowanceCount === 1 && singleFactor) {
+        const expected = gross.mul(Decimal.from(singleFactor)).div("100", 2);
+        const diff = expected.sub(netDiscount);
+        const absDiff = diff.cmp(0) < 0 ? Decimal.ZERO.sub(diff) : diff;
+        if (absDiff.cmp("0.01") <= 0) {
+          discountPct = singleFactor;
+        } else {
+          discountPct = trimDecimalStr(netDiscount.mul("100").div(gross, 4));
+        }
+      } else {
+        discountPct = trimDecimalStr(netDiscount.mul("100").div(gross, 4));
+      }
+    } else if (absQty.cmp(0) > 0 && netDiscount.cmp(0) < 0) {
+      // Net line surcharge: fold into unit price
+      unitPrice = gross.sub(netDiscount).div(absQty, 4);
+    }
+
+    // In UBL 2.1 CreditNote, CreditedQuantity is positive; negate for accounting storno
+    if (isCreditNote && qtyDec.cmp(0) > 0) {
+      qtyDec = Decimal.ZERO.sub(qtyDec);
+    }
+
+    const vat = tag(itemBlock, "Percent") || tag(blk, "Percent") || "19";
+
     lines.push({
       cod: `EF${idx++}`,
       denumire: name,
-      um: "BUC",
-      cantitate: qty,
-      pret_unita: price,
+      um,
+      cantitate: qtyDec.toString(),
+      pret_unita: unitPrice.toString(),
       tva_art: vat,
+      discount_pct: discountPct,
     });
   }
 
+  const issueDate = tag(headerXml, "IssueDate") || tag(cleanXml, "IssueDate") || new Date().toISOString().slice(0, 10);
+  const dueDate = tag(headerXml, "DueDate") || tag(cleanXml, "DueDate") || issueDate;
+
   return {
-    nr: tag(xml, "ID") || `EF-${Date.now() % 10000}`,
-    issueDate: tag(xml, "IssueDate") || new Date().toISOString().slice(0, 10),
-    dueDate: tag(xml, "DueDate") || tag(xml, "IssueDate") || new Date().toISOString().slice(0, 10),
-    currency: tag(xml, "DocumentCurrencyCode") || "RON",
+    nr: tag(headerXml, "ID") || tag(cleanXml, "ID") || `EF-${Date.now() % 10000}`,
+    documentType: isCreditNote ? "CreditNote" : "Invoice",
+    issueDate,
+    dueDate,
+    currency: tag(headerXml, "DocumentCurrencyCode") || tag(cleanXml, "DocumentCurrencyCode") || "RON",
     supplierName: tag(supplierBlock, "RegistrationName") || tag(supplierBlock, "Name") || "Furnizor e-Factura",
     supplierCui: tag(supplierBlock, "CompanyID") || "",
     lines,

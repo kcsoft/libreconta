@@ -177,6 +177,116 @@ describe("Phase 3 — ANAF Compliance, SPV e-Factura, SAF-T, Bilanț, e-Transpor
       const d205 = await call({ type: "fiscal.d205", payload: { year: 2026 } });
       expect(d205.data.rows.length).toBe(1);
       expect(d205.data.xml).toContain("<declaratie205");
+
+      // 7. e-Factura UBL regression tests: CustomizationID, unitCode, line discounts, and CreditNote
+      const ublWithCustomizationAndDiscount = `<?xml version="1.0" encoding="UTF-8"?>
+<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+         xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+         xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:CustomizationID>urn:cen.eu:en16931:2017#compliant#urn:efactura.mfinante.ro:CIUS-RO:1.0.1</cbc:CustomizationID>
+  <cbc:ID>FAC-2026-042</cbc:ID>
+  <cbc:IssueDate>2026-05-18</cbc:IssueDate>
+  <cbc:DueDate>2026-06-17</cbc:DueDate>
+  <cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>
+  <cbc:DocumentCurrencyCode>RON</cbc:DocumentCurrencyCode>
+  <cac:AccountingSupplierParty>
+    <cac:Party>
+      <cac:PartyTaxScheme><cbc:CompanyID>RO14399840</cbc:CompanyID></cac:PartyTaxScheme>
+      <cac:PartyLegalEntity><cbc:RegistrationName>FURNIZOR TEST &amp; CO SRL</cbc:RegistrationName></cac:PartyLegalEntity>
+    </cac:Party>
+  </cac:AccountingSupplierParty>
+  <cac:InvoiceLine>
+    <cbc:ID>1</cbc:ID>
+    <cbc:InvoicedQuantity unitCode="KGM">10</cbc:InvoicedQuantity>
+    <cbc:LineExtensionAmount currencyID="RON">900.00</cbc:LineExtensionAmount>
+    <cac:AllowanceCharge>
+      <cbc:ChargeIndicator>false</cbc:ChargeIndicator>
+      <cbc:MultiplierFactorNumeric>10</cbc:MultiplierFactorNumeric>
+      <cbc:Amount currencyID="RON">100.00</cbc:Amount>
+      <cbc:BaseAmount currencyID="RON">1000.00</cbc:BaseAmount>
+    </cac:AllowanceCharge>
+    <cac:Item>
+      <cbc:Name>Faina alba</cbc:Name>
+      <cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>9</cbc:Percent></cac:ClassifiedTaxCategory>
+    </cac:Item>
+    <cac:Price>
+      <cbc:PriceAmount currencyID="RON">100.00</cbc:PriceAmount>
+      <cac:AllowanceCharge>
+        <cbc:ChargeIndicator>false</cbc:ChargeIndicator>
+        <cbc:Amount currencyID="RON">20.00</cbc:Amount>
+        <cbc:BaseAmount currencyID="RON">120.00</cbc:BaseAmount>
+      </cac:AllowanceCharge>
+    </cac:Price>
+  </cac:InvoiceLine>
+  <cac:InvoiceLine>
+    <cbc:ID>2</cbc:ID>
+    <cbc:InvoicedQuantity unitCode="LTR">4</cbc:InvoicedQuantity>
+    <cbc:LineExtensionAmount currencyID="RON">150.00</cbc:LineExtensionAmount>
+    <cac:AllowanceCharge>
+      <cbc:ChargeIndicator>false</cbc:ChargeIndicator>
+      <cbc:Amount currencyID="RON">50.00</cbc:Amount>
+    </cac:AllowanceCharge>
+    <cac:Item>
+      <cbc:Name>Ulei floarea soarelui</cbc:Name>
+      <cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>19</cbc:Percent></cac:ClassifiedTaxCategory>
+    </cac:Item>
+    <cac:Price><cbc:PriceAmount currencyID="RON">50.00</cbc:PriceAmount></cac:Price>
+  </cac:InvoiceLine>
+</Invoice>`;
+      const imp2 = await call({
+        type: "efactura.importXml",
+        payload: { xml: ublWithCustomizationAndDiscount, default_account: "371" },
+      });
+      expect(imp2.data.purchase.nr_intrare).toBe("FAC-2026-042");
+      expect(imp2.data.parsed.supplierName).toBe("FURNIZOR TEST & CO SRL");
+      expect(imp2.data.parsed.lines.length).toBe(2);
+      expect(imp2.data.parsed.lines[0].um).toBe("KG");
+      expect(imp2.data.parsed.lines[0].discount_pct).toBe("10");
+      expect(imp2.data.parsed.lines[1].um).toBe("L");
+      expect(imp2.data.parsed.lines[1].discount_pct).toBe("25");
+      // Line 1: 900 + 9% (81) = 981; Line 2: 150 + 19% (28.50) = 178.50; Total = 1159.50
+      expect(imp2.data.purchase.baza_tva).toBe("1050.00");
+      expect(imp2.data.purchase.tva).toBe("109.50");
+      expect(imp2.data.purchase.total).toBe("1159.50");
+
+      const creditNoteUbl = `<?xml version="1.0" encoding="UTF-8"?>
+<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"
+            xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+            xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:CustomizationID>urn:cen.eu:en16931:2017#compliant#urn:efactura.mfinante.ro:CIUS-RO:1.0.1</cbc:CustomizationID>
+  <cbc:ID>CN-2026-007</cbc:ID>
+  <cbc:IssueDate>2026-05-20</cbc:IssueDate>
+  <cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>
+  <cbc:DocumentCurrencyCode>RON</cbc:DocumentCurrencyCode>
+  <cac:AccountingSupplierParty>
+    <cac:Party>
+      <cac:PartyTaxScheme><cbc:CompanyID>RO14399840</cbc:CompanyID></cac:PartyTaxScheme>
+      <cac:PartyLegalEntity><cbc:RegistrationName>FURNIZOR SPV SRL</cbc:RegistrationName></cac:PartyLegalEntity>
+    </cac:Party>
+  </cac:AccountingSupplierParty>
+  <cac:CreditNoteLine>
+    <cbc:ID>1</cbc:ID>
+    <cbc:CreditedQuantity unitCode="HUR">5</cbc:CreditedQuantity>
+    <cbc:LineExtensionAmount currencyID="RON">500.00</cbc:LineExtensionAmount>
+    <cac:Item>
+      <cbc:Name>Storno consultanta IT</cbc:Name>
+      <cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>19</cbc:Percent></cac:ClassifiedTaxCategory>
+    </cac:Item>
+    <cac:Price><cbc:PriceAmount currencyID="RON">100.00</cbc:PriceAmount></cac:Price>
+  </cac:CreditNoteLine>
+</CreditNote>`;
+      const impCn = await call({
+        type: "efactura.importXml",
+        payload: { xml: creditNoteUbl, default_account: "628" },
+      });
+      expect(impCn.data.purchase.nr_intrare).toBe("CN-2026-007");
+      expect(impCn.data.parsed.documentType).toBe("CreditNote");
+      expect(impCn.data.parsed.lines.length).toBe(1);
+      expect(impCn.data.parsed.lines[0].um).toBe("ORE");
+      expect(impCn.data.parsed.lines[0].cantitate).toBe("-5");
+      expect(impCn.data.purchase.baza_tva).toBe("-500.00");
+      expect(impCn.data.purchase.tva).toBe("-95.00");
+      expect(impCn.data.purchase.total).toBe("-595.00");
     } finally {
       ws.close();
     }
