@@ -1,151 +1,456 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use serde::Serialize;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::io::Read;
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, RunEvent};
+use lettre::message::{header::ContentType, Mailbox, SinglePart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{Message, SmtpTransport, Transport};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::Manager;
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SidecarConfig {
-    api_url: String,
-    ipc_secret: String,
-}
-
-struct SidecarState {
-    child: Mutex<Option<Child>>,
-    config: SidecarConfig,
-}
-
-fn pick_ephemeral_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .unwrap_or(4310)
-}
-
-fn generate_ipc_secret() -> String {
-    let mut bytes = [0u8; 32];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        for (idx, chunk) in bytes.chunks_mut(8).enumerate() {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u128(now ^ (pid << 32) ^ (idx as u128));
-            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-        }
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn locate_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) {
-        "libreconta-server.exe"
-    } else {
-        "libreconta-server"
-    };
-
-    // 1. Next to the packaged executable (macOS .app/Contents/MacOS/libreconta-server or Linux/Windows)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let direct = dir.join(bin_name);
-            if direct.exists() {
-                return Some(direct);
-            }
-        }
-    }
-    // 2. Bundled resource directory fallback
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let candidate = res_dir.join("binaries").join(bin_name);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    // 3. Development fallback inside src-tauri/binaries/
-    let target_triple = option_env!("TAURI_ENV_TARGET_TRIPLE").unwrap_or("aarch64-apple-darwin");
-    let dev_ext = if cfg!(windows) { ".exe" } else { "" };
-    let dev_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("binaries")
-        .join(format!("libreconta-server-{target_triple}{dev_ext}"));
-    if dev_bin.exists() {
-        return Some(dev_bin);
-    }
-    None
-}
-
-fn spawn_sidecar(app: &tauri::AppHandle, port: u16, ipc_secret: &str) -> Option<Child> {
-    let data_dir = app
-        .path()
+fn data_root(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("./data"))
-        .join("data");
-    let _ = std::fs::create_dir_all(&data_dir);
+        .join("data")
+}
 
-    let bin = locate_sidecar_binary(app)?;
-    let mut cmd = Command::new(bin);
-    cmd.env("LIBRECONTA_DATA_DIR", data_dir)
-        .env("LIBRECONTA_PORT", port.to_string())
-        .env("LIBRECONTA_IPC_SECRET", ipc_secret);
+fn backup_root(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("./data"))
+        .join("backups")
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+fn is_safe_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn resolve_db_key_path(root: &Path, key: &str) -> Result<PathBuf, String> {
+    match key {
+        "/config.db" => Ok(root.join("config.db")),
+        "/freetab.db" => Ok(root.join("freetab.db")),
+        _ => {
+            if let Some(rest) = key.strip_prefix("/company-") {
+                if let Some(cod) = rest.strip_suffix(".db") {
+                    if is_safe_token(cod) {
+                        return Ok(root.join("companies").join(cod).join("company.db"));
+                    }
+                }
+            }
+            Err(format!("Invalid database key: {key}"))
+        }
     }
+}
 
-    cmd.spawn().ok()
+fn extract_raw_body(body: &InvokeBody) -> Result<Vec<u8>, String> {
+    match body {
+        InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        InvokeBody::Json(val) => serde_json::from_value::<Vec<u8>>(val.clone())
+            .map_err(|e| format!("Expected raw binary payload: {e}")),
+    }
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid target filename".to_string())?;
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp"));
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write tmp failed: {e}"))?;
+        f.sync_all().map_err(|e| format!("fsync tmp failed: {e}"))?;
+    }
+    fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("atomic rename failed: {e}")
+    })
 }
 
 #[tauri::command]
-fn get_sidecar_config(state: tauri::State<'_, SidecarState>) -> SidecarConfig {
-    state.config.clone()
-}
-
-fn main() {
-    let port = pick_ephemeral_port();
-    let ipc_secret = generate_ipc_secret();
-    let config = SidecarConfig {
-        api_url: format!("http://127.0.0.1:{port}"),
-        ipc_secret: ipc_secret.clone(),
-    };
-
-    let app = tauri::Builder::default()
-        .manage(SidecarState {
-            child: Mutex::new(None),
-            config,
-        })
-        .invoke_handler(tauri::generate_handler![get_sidecar_config])
-        .setup(move |app| {
-            let child = spawn_sidecar(app.handle(), port, &ipc_secret);
-            if let Ok(mut guard) = app.state::<SidecarState>().child.lock() {
-                *guard = child;
-            }
-            Ok(())
-        })
-        .build(tauri::generate_context!())
-        .expect("error while building LibreConta Tauri application");
-
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            if let Ok(mut guard) = app_handle.state::<SidecarState>().child.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+fn storage_list_dbs(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let root = data_root(&app);
+    let mut keys = Vec::new();
+    if root.join("config.db").is_file() {
+        keys.push("/config.db".to_string());
+    }
+    if root.join("freetab.db").is_file() {
+        keys.push("/freetab.db".to_string());
+    }
+    let companies_dir = root.join("companies");
+    if let Ok(entries) = fs::read_dir(&companies_dir) {
+        for entry in entries.flatten() {
+            if let Some(cod) = entry.file_name().to_str() {
+                if is_safe_token(cod) && entry.path().join("company.db").is_file() {
+                    keys.push(format!("/company-{cod}.db"));
                 }
             }
         }
-    });
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+#[tauri::command]
+fn storage_read_db(app: tauri::AppHandle, key: String) -> Result<Response, String> {
+    let path = resolve_db_key_path(&data_root(&app), &key)?;
+    if !path.is_file() {
+        return Ok(Response::new(Vec::<u8>::new()));
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("Failed reading {key}: {e}"))?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+fn storage_write_db(app: tauri::AppHandle, request: Request<'_>) -> Result<(), String> {
+    let key = request
+        .headers()
+        .get("x-db-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "Missing x-db-key header".to_string())?;
+    let path = resolve_db_key_path(&data_root(&app), key)?;
+    let bytes = extract_raw_body(request.body())?;
+    atomic_write_file(&path, &bytes)?;
+    // Clean up any stale WAL/SHM sidecar files left behind by older WAL-mode builds
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = fs::remove_file(wal);
+    let _ = fs::remove_file(shm);
+    Ok(())
+}
+
+#[tauri::command]
+fn storage_delete_db(app: tauri::AppHandle, key: String) -> Result<bool, String> {
+    if key == "/config.db" || key == "/freetab.db" {
+        return Err("Refusing to delete shared workspace database".to_string());
+    }
+    let path = resolve_db_key_path(&data_root(&app), &key)?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    fs::remove_file(&path).map_err(|e| format!("Failed removing {key}: {e}"))?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn storage_backup_db(app: tauri::AppHandle, request: Request<'_>) -> Result<String, String> {
+    let filename = request
+        .headers()
+        .get("x-backup-filename")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "Missing x-backup-filename header".to_string())?;
+    let valid_name = !filename.is_empty()
+        && filename.len() <= 128
+        && filename.ends_with(".db")
+        && filename
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+    if !valid_name || filename.contains("..") {
+        return Err(format!("Invalid backup filename: {filename}"));
+    }
+    let bytes = extract_raw_body(request.body())?;
+    let target = backup_root(&app).join(filename);
+    atomic_write_file(&target, &bytes)?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[derive(Deserialize)]
+struct NativeFetchRequest {
+    url: String,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body: Option<String>,
+}
+
+#[derive(Serialize)]
+struct NativeFetchResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[tauri::command]
+async fn native_fetch(req: NativeFetchRequest) -> Result<NativeFetchResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = req.url.trim().to_string();
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("Only http:// and https:// URLs are allowed".to_string());
+        }
+        let method = req
+            .method
+            .unwrap_or_else(|| "GET".to_string())
+            .to_uppercase();
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        let mut request = agent.request(&method, &url);
+        if let Some(hdrs) = &req.headers {
+            for (k, v) in hdrs {
+                request = request.set(k, v);
+            }
+        }
+        let result = if let Some(body) = req.body {
+            request.send_string(&body)
+        } else {
+            request.call()
+        };
+
+        let read_resp = |resp: ureq::Response| -> Result<NativeFetchResponse, String> {
+            let status = resp.status();
+            let mut headers = HashMap::new();
+            for name in resp.headers_names() {
+                if let Some(val) = resp.header(&name) {
+                    headers.insert(name.to_lowercase(), val.to_string());
+                }
+            }
+            let mut raw = Vec::new();
+            resp.into_reader()
+                .take(32 * 1024 * 1024)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("Failed reading HTTP response: {e}"))?;
+            let body = String::from_utf8_lossy(&raw).into_owned();
+            Ok(NativeFetchResponse {
+                status,
+                headers,
+                body,
+            })
+        };
+
+        match result {
+            Ok(resp) => read_resp(resp),
+            Err(ureq::Error::Status(_code, resp)) => read_resp(resp),
+            Err(ureq::Error::Transport(t)) => Err(format!("Network error: {t}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("Fetch task join error: {e}"))?
+}
+
+#[derive(Serialize)]
+struct DbfFilePair {
+    table_name: String,
+    dbf_name: String,
+    fpt_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DbfInspectResult {
+    exists: bool,
+    abs_path: String,
+    files: Vec<DbfFilePair>,
+}
+
+#[tauri::command]
+fn dbf_inspect_dir(source_path: String) -> Result<DbfInspectResult, String> {
+    let p = PathBuf::from(source_path.trim());
+    let abs = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+    let abs_str = abs.to_string_lossy().into_owned();
+    if !abs.is_dir() {
+        return Ok(DbfInspectResult {
+            exists: false,
+            abs_path: abs_str,
+            files: Vec::new(),
+        });
+    }
+
+    let mut all_names: Vec<String> = Vec::new();
+    let entries = fs::read_dir(&abs).map_err(|e| format!("Failed reading directory: {e}"))?;
+    for entry in entries.flatten() {
+        if entry.path().is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                all_names.push(name.to_string());
+            }
+        }
+    }
+
+    let mut fpt_by_lower_stem: HashMap<String, String> = HashMap::new();
+    for name in &all_names {
+        if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".fpt") {
+            let stem = name[..name.len() - 4].to_lowercase();
+            fpt_by_lower_stem.insert(stem, name.clone());
+        }
+    }
+
+    let mut files: Vec<DbfFilePair> = Vec::new();
+    for name in &all_names {
+        if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".dbf") {
+            let stem = name[..name.len() - 4].to_lowercase();
+            let fpt_name = fpt_by_lower_stem.get(&stem).cloned();
+            files.push(DbfFilePair {
+                table_name: stem,
+                dbf_name: name.clone(),
+                fpt_name,
+            });
+        }
+    }
+    files.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+
+    Ok(DbfInspectResult {
+        exists: true,
+        abs_path: abs_str,
+        files,
+    })
+}
+
+#[tauri::command]
+fn dbf_read_file(dir_path: String, file_name: String) -> Result<Response, String> {
+    let fname_path = Path::new(&file_name);
+    let mut comps = fname_path.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err(format!("Invalid file name: {file_name}")),
+    }
+    let full = Path::new(&dir_path).join(fname_path);
+    let bytes = fs::read(&full).map_err(|e| format!("Failed reading {}: {e}", full.display()))?;
+    Ok(Response::new(bytes))
+}
+
+#[derive(Deserialize)]
+struct SmtpConfigInput {
+    host: String,
+    port: u16,
+    secure: Option<bool>,
+    username: Option<String>,
+    password: Option<String>,
+    from_email: String,
+    from_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SmtpMessageInput {
+    to_email: String,
+    subject: String,
+    body: String,
+    html_body: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SmtpSendResult {
+    ok: bool,
+    response: String,
+}
+
+#[tauri::command]
+async fn send_smtp(cfg: SmtpConfigInput, msg: SmtpMessageInput) -> Result<SmtpSendResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = cfg.host.trim();
+        if host.is_empty() {
+            return Err("SMTP host is empty".to_string());
+        }
+        let port = if cfg.port == 0 { 587 } else { cfg.port };
+        let implicit_tls = cfg.secure.unwrap_or(false) || port == 465;
+
+        let from_addr = if cfg.from_email.trim().is_empty() {
+            cfg.username
+                .as_deref()
+                .unwrap_or("noreply@libreconta.local")
+                .trim()
+        } else {
+            cfg.from_email.trim()
+        };
+        let from_mailbox = Mailbox::new(
+            cfg.from_name
+                .as_ref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            from_addr
+                .parse()
+                .map_err(|e| format!("Invalid sender email '{from_addr}': {e}"))?,
+        );
+        let to_mailbox: Mailbox = msg
+            .to_email
+            .trim()
+            .parse()
+            .map_err(|e| format!("Invalid recipient email '{}': {e}", msg.to_email))?;
+
+        let is_html = msg
+            .html_body
+            .as_ref()
+            .map(|h| !h.trim().is_empty())
+            .unwrap_or(false);
+        let body_text = if is_html {
+            msg.html_body.unwrap_or_default()
+        } else {
+            msg.body
+        };
+
+        let email = Message::builder()
+            .from(from_mailbox)
+            .to(to_mailbox)
+            .subject(msg.subject)
+            .singlepart(
+                SinglePart::builder()
+                    .header(if is_html {
+                        ContentType::TEXT_HTML
+                    } else {
+                        ContentType::TEXT_PLAIN
+                    })
+                    .body(body_text),
+            )
+            .map_err(|e| format!("Failed building email: {e}"))?;
+
+        let mut builder = if implicit_tls {
+            SmtpTransport::relay(host)
+                .map_err(|e| format!("SMTP TLS relay error: {e}"))?
+                .port(port)
+        } else {
+            SmtpTransport::starttls_relay(host)
+                .map_err(|e| format!("SMTP STARTTLS relay error: {e}"))?
+                .port(port)
+        };
+
+        if let Some(user) = cfg.username.as_ref().map(|u| u.trim()).filter(|u| !u.is_empty()) {
+            let creds = Credentials::new(
+                user.to_string(),
+                cfg.password.unwrap_or_default(),
+            );
+            builder = builder.credentials(creds);
+        }
+
+        let mailer = builder.timeout(Some(Duration::from_secs(20))).build();
+        let resp = mailer
+            .send(&email)
+            .map_err(|e| format!("SMTP send failed: {e}"))?;
+        let text = resp.message().collect::<Vec<_>>().join(" ");
+        Ok(SmtpSendResult {
+            ok: true,
+            response: format!("{} {}", resp.code(), text).trim().to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("SMTP task join error: {e}"))?
+}
+
+fn main() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            storage_list_dbs,
+            storage_read_db,
+            storage_write_db,
+            storage_delete_db,
+            storage_backup_db,
+            native_fetch,
+            dbf_inspect_dir,
+            dbf_read_file,
+            send_smtp,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LibreConta Tauri application");
 }

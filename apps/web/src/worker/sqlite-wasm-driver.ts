@@ -8,38 +8,64 @@ function normalizeParams(params: SqlParam[]): SqlValue[] {
   });
 }
 
+const NON_MUTATING_SQL =
+  /^\s*(?:SELECT\b|EXPLAIN\b|BEGIN\b|COMMIT\b|END\b|ROLLBACK\b|SAVEPOINT\b|RELEASE\b|ATTACH\b|DETACH\b|PRAGMA\s+[A-Za-z0-9_.]+\s*(?:\([^)=]*\))?\s*;?\s*$)/i;
+
+function isLikelyMutatingSql(sql: string): boolean {
+  return !NON_MUTATING_SQL.test(sql);
+}
+
 /**
  * Synchronous `SqliteDriver` adapter over `@sqlite.org/sqlite-wasm` OO1 `Database`.
- * Supports nested transactions via SQLite `SAVEPOINT`s so all domain services and
- * transactional Unit-of-Work mutations work identically to `bun:sqlite`.
+ * Supports nested transactions via SQLite `SAVEPOINT`s and tracks dirty state so
+ * external persistence backends (Tauri filesystem / IndexedDB) only flush modified DBs.
  */
 export class SqliteWasmDriver implements SqliteDriver {
   private txDepth = 0;
+  private dirty = false;
 
   constructor(
     readonly raw: Database,
     private readonly sqlite3: Sqlite3Static
   ) {}
 
+  isDirty(): boolean {
+    return this.dirty;
+  }
+
+  markDirty(): void {
+    this.dirty = true;
+  }
+
+  markClean(): void {
+    this.dirty = false;
+  }
+
   exec(sql: string): void {
+    if (isLikelyMutatingSql(sql)) this.dirty = true;
     this.raw.exec(sql);
   }
 
   run(sql: string, ...params: SqlParam[]): { changes: number; lastInsertRowid: number | bigint } {
+    if (isLikelyMutatingSql(sql)) this.dirty = true;
     if (params.length === 0) {
       this.raw.exec(sql);
     } else {
       this.raw.exec({ sql, bind: normalizeParams(params) });
     }
+    const changes = this.raw.changes();
+    if (changes > 0) this.dirty = true;
     return {
-      changes: this.raw.changes(),
+      changes,
       lastInsertRowid: this.sqlite3.capi.sqlite3_last_insert_rowid(this.raw),
     };
   }
 
   private makeStatement<TRow>(sql: string): SqlStatement<TRow> {
+    const mutating = isLikelyMutatingSql(sql);
     return {
       all: (...params: SqlParam[]): TRow[] => {
+        if (mutating) this.dirty = true;
         const rows: TRow[] = [];
         this.raw.exec({
           sql,
@@ -52,6 +78,7 @@ export class SqliteWasmDriver implements SqliteDriver {
         return rows;
       },
       get: (...params: SqlParam[]): TRow | null => {
+        if (mutating) this.dirty = true;
         let first: TRow | null = null;
         this.raw.exec({
           sql,
@@ -59,7 +86,7 @@ export class SqliteWasmDriver implements SqliteDriver {
           rowMode: "object",
           callback: (row: unknown): false => {
             if (first === null) first = row as TRow;
-            return false; // stop after first row
+            return false;
           },
         });
         return first;

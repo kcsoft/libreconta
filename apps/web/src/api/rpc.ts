@@ -10,10 +10,11 @@ import type { WorkerRequest, WorkerResponse } from "../worker/libreconta.worker"
 export type { CommandPayload, CommandType, CompanyRecord, UserPermissions, UserRecord };
 
 /**
- * Typed JSON-RPC client for `@libreconta/app-server`:
- *  - Standard Web dev: Vite proxy `/api` -> `http://127.0.0.1:4310`
- *  - Tauri Desktop: ephemeral localhost sidecar + per-launch IPC secret
- *  - Static Browser build (`VITE_STATIC_MODE=true`): Dedicated Web Worker running `@sqlite.org/sqlite-wasm` + OPFS
+ * Pluggable transport abstraction for `@libreconta/app-server`:
+ *  - `TauriDirectTransport`: In-process SQLite-WASM engine on the Tauri main frame (no Worker / no TCP / no sidecar),
+ *    persisting real `.db` files atomically in OS AppData + native Rust HTTP/DBF/SMTP bridge.
+ *  - `WorkerRpcTransport`: Dedicated Web Worker engine for Static Browser Demo (`VITE_STATIC_MODE=true`) using OPFS / IndexedDB.
+ *  - `HttpRpcTransport`: JSON-RPC over HTTP for local Web dev (`dev:web`) and Docker / self-hosted multi-user deployments.
  */
 
 export class RpcError extends Error {
@@ -26,15 +27,28 @@ export class RpcError extends Error {
   }
 }
 
-export const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === "true";
+export interface HealthStatus {
+  ok: boolean;
+  companies: number;
+  persistent?: boolean;
+  storage?: "tauri-fs" | "opfs" | "indexeddb" | "memory";
+}
 
-// --- Static Browser Web Worker Transport ---
-let staticWorker: Worker | null = null;
-let nextReqId = 1;
-const pendingWorkerReqs = new Map<
-  number,
-  { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void }
->();
+export interface RpcTransport {
+  checkHealth(): Promise<HealthStatus>;
+  login(username: string, password: string): Promise<{ token: string; user: UserRecord }>;
+  logout(token: string): Promise<void>;
+  rpcCall<T = unknown, C extends CommandType = CommandType>(
+    token: string,
+    companyCod: string,
+    type: C,
+    payload?: CommandPayload<C>
+  ): Promise<T>;
+}
+
+export const IS_TAURI = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === "true";
+const EXPLICIT_API_URL = import.meta.env.VITE_LIBRECONTA_API_URL as string | undefined;
 
 function triggerBrowserDownload(filename: string, bytes: Uint8Array): void {
   const copy = new Uint8Array(bytes.byteLength);
@@ -50,159 +64,217 @@ function triggerBrowserDownload(filename: string, bytes: Uint8Array): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function getStaticWorker(): Worker {
-  if (!staticWorker) {
-    staticWorker = new Worker(new URL("../worker/libreconta.worker.ts", import.meta.url), {
-      type: "module",
+class TauriDirectTransport implements RpcTransport {
+  private enginePromise: Promise<typeof import("../worker/tauri-engine")> | null = null;
+
+  private loadEngine(): Promise<typeof import("../worker/tauri-engine")> {
+    if (!this.enginePromise) {
+      this.enginePromise = import("../worker/tauri-engine");
+    }
+    return this.enginePromise;
+  }
+
+  private toRpcError(err: unknown, fallback: string): RpcError {
+    if (err instanceof RpcError) return err;
+    const status =
+      typeof err === "object" && err !== null && "status" in err && typeof (err as { status: unknown }).status === "number"
+        ? (err as { status: number }).status
+        : 500;
+    const msg = err instanceof Error ? err.message : String(err || fallback);
+    return new RpcError(msg, status);
+  }
+
+  async checkHealth(): Promise<HealthStatus> {
+    try {
+      const mod = await this.loadEngine();
+      return await mod.tauriCheckHealth();
+    } catch (err) {
+      throw this.toRpcError(err, "Eroare inițializare bază de date locală");
+    }
+  }
+
+  async login(username: string, password: string): Promise<{ token: string; user: UserRecord }> {
+    try {
+      const mod = await this.loadEngine();
+      return await mod.tauriLogin(username, password);
+    } catch (err) {
+      throw this.toRpcError(err, "Autentificare eșuată");
+    }
+  }
+
+  async logout(token: string): Promise<void> {
+    const mod = await this.loadEngine();
+    await mod.tauriLogout(token).catch(() => {});
+  }
+
+  async rpcCall<T = unknown, C extends CommandType = CommandType>(
+    token: string,
+    companyCod: string,
+    type: C,
+    payload?: CommandPayload<C>
+  ): Promise<T> {
+    try {
+      const mod = await this.loadEngine();
+      return await mod.tauriRpcCall<T, C>(token, companyCod, type, payload);
+    } catch (err) {
+      throw this.toRpcError(err, "Eroare RPC");
+    }
+  }
+}
+
+class WorkerRpcTransport implements RpcTransport {
+  private worker: Worker | null = null;
+  private nextReqId = 1;
+  private readonly pending = new Map<
+    number,
+    { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void }
+  >();
+
+  private getWorker(): Worker {
+    if (!this.worker) {
+      const w = new Worker(new URL("../worker/libreconta.worker.ts", import.meta.url), {
+        type: "module",
+      });
+      w.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        const res = event.data;
+        if (res.backupDownload) {
+          triggerBrowserDownload(res.backupDownload.filename, res.backupDownload.bytes);
+        }
+        const pending = this.pending.get(res.id);
+        if (pending) {
+          this.pending.delete(res.id);
+          pending.resolve(res);
+        }
+      };
+      w.onerror = (err) => {
+        const errMsg = err.message || "SQLite-WASM worker error";
+        for (const p of this.pending.values()) {
+          p.reject(new RpcError(errMsg, 500));
+        }
+        this.pending.clear();
+      };
+      this.worker = w;
+    }
+    return this.worker;
+  }
+
+  private call(req: Omit<WorkerRequest, "id">): Promise<WorkerResponse> {
+    const worker = this.getWorker();
+    const id = this.nextReqId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage({ ...req, id } satisfies WorkerRequest);
     });
-    staticWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-      const res = event.data;
-      if (res.backupDownload) {
-        triggerBrowserDownload(res.backupDownload.filename, res.backupDownload.bytes);
-      }
-      const pending = pendingWorkerReqs.get(res.id);
-      if (pending) {
-        pendingWorkerReqs.delete(res.id);
-        pending.resolve(res);
-      }
-    };
-    staticWorker.onerror = (err) => {
-      const msg = err.message || "SQLite-WASM worker error";
-      for (const p of pendingWorkerReqs.values()) {
-        p.reject(new RpcError(msg, 500));
-      }
-      pendingWorkerReqs.clear();
-    };
   }
-  return staticWorker;
-}
 
-function callWorker(req: Omit<WorkerRequest, "id">): Promise<WorkerResponse> {
-  const worker = getStaticWorker();
-  const id = nextReqId++;
-  return new Promise((resolve, reject) => {
-    pendingWorkerReqs.set(id, { resolve, reject });
-    worker.postMessage({ ...req, id } satisfies WorkerRequest);
-  });
-}
-
-// --- HTTP / Tauri Sidecar Transport ---
-interface TauriInternals {
-  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-}
-
-const IS_TAURI = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-
-let cachedRuntimeConfig: Promise<{ apiBase: string; ipcSecret: string | null }> | null = null;
-
-function resolveRuntimeConfig(): Promise<{ apiBase: string; ipcSecret: string | null }> {
-  if (cachedRuntimeConfig) return cachedRuntimeConfig;
-  const envUrl = import.meta.env.VITE_LIBRECONTA_API_URL as string | undefined;
-  if (!IS_TAURI) {
-    cachedRuntimeConfig = Promise.resolve({ apiBase: envUrl ?? "/api", ipcSecret: null });
-    return cachedRuntimeConfig;
-  }
-  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
-  if (typeof internals?.invoke === "function") {
-    cachedRuntimeConfig = internals
-      .invoke<{ apiUrl: string; ipcSecret: string }>("get_sidecar_config")
-      .then((cfg) => ({ apiBase: envUrl ?? cfg.apiUrl, ipcSecret: cfg.ipcSecret || null }))
-      .catch(() => ({ apiBase: envUrl ?? "http://127.0.0.1:4310", ipcSecret: null }));
-  } else {
-    cachedRuntimeConfig = Promise.resolve({ apiBase: envUrl ?? "http://127.0.0.1:4310", ipcSecret: null });
-  }
-  return cachedRuntimeConfig;
-}
-
-function buildHeaders(ipcSecret: string | null, extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
-  if (ipcSecret) headers["X-LibreConta-Secret"] = ipcSecret;
-  return headers;
-}
-
-export async function checkHealth(): Promise<{
-  ok: boolean;
-  companies: number;
-  persistent?: boolean;
-  storage?: "opfs" | "indexeddb" | "memory";
-}> {
-  if (IS_STATIC_MODE) {
-    const res = await callWorker({ kind: "health" });
+  async checkHealth(): Promise<HealthStatus> {
+    const res = await this.call({ kind: "health" });
     if (!res.ok) throw new RpcError(res.error ?? "Worker init failed", res.status);
-    return res.data as {
-      ok: boolean;
-      companies: number;
-      persistent?: boolean;
-      storage?: "opfs" | "indexeddb" | "memory";
-    };
+    return res.data as HealthStatus;
   }
-  const { apiBase } = await resolveRuntimeConfig();
-  const res = await fetch(`${apiBase}/health`);
-  if (!res.ok) throw new RpcError(`Server unreachable (${res.status})`, res.status);
-  return res.json();
-}
 
-export async function login(
-  username: string,
-  password: string
-): Promise<{ token: string; user: UserRecord }> {
-  if (IS_STATIC_MODE) {
-    const res = await callWorker({ kind: "login", username, password });
+  async login(username: string, password: string): Promise<{ token: string; user: UserRecord }> {
+    const res = await this.call({ kind: "login", username, password });
     const data = res.data as { token?: string; user?: UserRecord } | undefined;
     if (!res.ok || !data?.token || !data?.user) {
       throw new RpcError(res.error ?? "Autentificare eșuată", res.status);
     }
     return { token: data.token, user: data.user };
   }
-  const { apiBase, ipcSecret } = await resolveRuntimeConfig();
-  const res = await fetch(`${apiBase}/auth/login`, {
-    method: "POST",
-    headers: buildHeaders(ipcSecret, { "Content-Type": "application/json" }),
-    body: JSON.stringify({ username, password }),
-  });
-  const body = (await res.json()) as { ok: boolean; token?: string; user?: UserRecord; error?: string };
-  if (!res.ok || !body.ok || !body.token || !body.user) {
-    throw new RpcError(body.error ?? "Autentificare eșuată", res.status);
+
+  async logout(token: string): Promise<void> {
+    await this.call({ kind: "logout", token }).catch(() => {});
   }
-  return { token: body.token, user: body.user };
+
+  async rpcCall<T = unknown, C extends CommandType = CommandType>(
+    token: string,
+    companyCod: string,
+    type: C,
+    payload?: CommandPayload<C>
+  ): Promise<T> {
+    const command = payload === undefined ? { type } : { type, payload };
+    const res = await this.call({ kind: "rpc", token, companyCod, command });
+    if (!res.ok) throw new RpcError(res.error ?? `RPC error (${res.status})`, res.status);
+    return res.data as T;
+  }
 }
 
-export async function logout(token: string): Promise<void> {
-  if (IS_STATIC_MODE) {
-    await callWorker({ kind: "logout", token }).catch(() => {});
-    return;
+class HttpRpcTransport implements RpcTransport {
+  constructor(private readonly apiBase: string) {}
+
+  async checkHealth(): Promise<HealthStatus> {
+    const res = await fetch(`${this.apiBase}/health`);
+    if (!res.ok) throw new RpcError(`Server unreachable (${res.status})`, res.status);
+    return res.json();
   }
-  const { apiBase, ipcSecret } = await resolveRuntimeConfig();
-  await fetch(`${apiBase}/auth/logout`, {
-    method: "POST",
-    headers: buildHeaders(ipcSecret, { Authorization: `Bearer ${token}` }),
-  }).catch(() => {});
+
+  async login(username: string, password: string): Promise<{ token: string; user: UserRecord }> {
+    const res = await fetch(`${this.apiBase}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const body = (await res.json()) as { ok: boolean; token?: string; user?: UserRecord; error?: string };
+    if (!res.ok || !body.ok || !body.token || !body.user) {
+      throw new RpcError(body.error ?? "Autentificare eșuată", res.status);
+    }
+    return { token: body.token, user: body.user };
+  }
+
+  async logout(token: string): Promise<void> {
+    await fetch(`${this.apiBase}/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => {});
+  }
+
+  async rpcCall<T = unknown, C extends CommandType = CommandType>(
+    token: string,
+    companyCod: string,
+    type: C,
+    payload?: CommandPayload<C>
+  ): Promise<T> {
+    const command = payload === undefined ? { type } : { type, payload };
+    const res = await fetch(`${this.apiBase}/rpc`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ companyCod, command }),
+    });
+    const body = (await res.json()) as { ok: boolean; data?: T; error?: string };
+    if (!res.ok || !body.ok) {
+      throw new RpcError(body.error ?? `RPC error (${res.status})`, res.status);
+    }
+    return body.data as T;
+  }
 }
 
-export async function rpcCall<T = unknown, C extends CommandType = CommandType>(
+export const activeTransport: RpcTransport =
+  !EXPLICIT_API_URL && IS_TAURI
+    ? new TauriDirectTransport()
+    : !EXPLICIT_API_URL && IS_STATIC_MODE
+      ? new WorkerRpcTransport()
+      : new HttpRpcTransport(EXPLICIT_API_URL ?? "/api");
+
+export function checkHealth(): Promise<HealthStatus> {
+  return activeTransport.checkHealth();
+}
+
+export function login(username: string, password: string): Promise<{ token: string; user: UserRecord }> {
+  return activeTransport.login(username, password);
+}
+
+export function logout(token: string): Promise<void> {
+  return activeTransport.logout(token);
+}
+
+export function rpcCall<T = unknown, C extends CommandType = CommandType>(
   token: string,
   companyCod: string,
   type: C,
   payload?: CommandPayload<C>
 ): Promise<T> {
-  const command = payload === undefined ? { type } : { type, payload };
-  if (IS_STATIC_MODE) {
-    const res = await callWorker({ kind: "rpc", token, companyCod, command });
-    if (!res.ok) throw new RpcError(res.error ?? `RPC error (${res.status})`, res.status);
-    return res.data as T;
-  }
-  const { apiBase, ipcSecret } = await resolveRuntimeConfig();
-  const res = await fetch(`${apiBase}/rpc`, {
-    method: "POST",
-    headers: buildHeaders(ipcSecret, {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    }),
-    body: JSON.stringify({ companyCod, command }),
-  });
-  const body = (await res.json()) as { ok: boolean; data?: T; error?: string };
-  if (!res.ok || !body.ok) {
-    throw new RpcError(body.error ?? `RPC error (${res.status})`, res.status);
-  }
-  return body.data as T;
+  return activeTransport.rpcCall<T, C>(token, companyCod, type, payload);
 }

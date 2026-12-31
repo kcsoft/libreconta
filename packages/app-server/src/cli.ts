@@ -39,13 +39,13 @@ const app = new LibreContaApplication(ws, {
     }
     try {
       const mod = await import("@libreconta/dbf-import");
-      const targetDbPath = ws.getCompanyDbPath(companyCod);
-      const summary = mod.importDbfDirectory(absPath, targetDbPath);
+      const targetDbPath = ws.companyDbPath(companyCod);
+      const summary = mod.importDbfDirectory(absPath, targetDbPath, { applyCompanyIndexes: true });
       return {
         tables_imported: summary.tablesImported,
-        rows_imported: summary.totalRows,
+        rows_imported: summary.totalRowsImported,
         status: "IMPORTAT_OK",
-        details: `Importate ${summary.tablesImported} tabele (${summary.totalRows} rânduri) din ${absPath}.`,
+        details: `Importate ${summary.tablesImported} tabele (${summary.totalRowsImported} rânduri) din ${absPath}.`,
       };
     } catch (e) {
       return {

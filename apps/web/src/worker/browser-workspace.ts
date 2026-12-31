@@ -20,35 +20,59 @@ export interface BrowserBackupArtifact {
   bytes: Uint8Array;
 }
 
-export type BrowserStorageMode = "opfs" | "indexeddb" | "memory";
+export type BrowserStorageMode = "tauri-fs" | "opfs" | "indexeddb" | "memory";
+
+/**
+ * Pluggable native disk persistence backend (backed by Tauri Rust filesystem commands
+ * in single-binary desktop mode). Stores real `.db` files in the OS app data folder.
+ */
+export interface NativeDiskBackend {
+  listDbs(): Promise<string[]>;
+  readDb(key: string): Promise<Uint8Array>;
+  writeDb(key: string, bytes: Uint8Array): Promise<void>;
+  deleteDb(key: string): Promise<boolean>;
+  writeBackup(filename: string, bytes: Uint8Array): Promise<string>;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
 /**
- * Browser-native `WorkspaceLike` backed by `@sqlite.org/sqlite-wasm`.
+ * Runtime-agnostic `WorkspaceLike` backed by `@sqlite.org/sqlite-wasm`.
  * Persistence tiers:
- *  1. OPFS `opfs-sahpool` VFS (fast, zero COOP/COEP headers, retried on reload lock contention)
- *  2. IndexedDB binary blob persistence (`libreconta-sqlite-v1`) when OPFS is unavailable
- *  3. Pure `:memory:` fallback only if both OPFS and IndexedDB are blocked
+ *  1. `tauri-fs`: Real `.db` files on disk in the OS AppData folder via Tauri binary IPC (single-binary desktop)
+ *  2. `opfs`: OPFS `opfs-sahpool` VFS (fast static browser mode, zero COOP/COEP headers)
+ *  3. `indexeddb`: IndexedDB binary blob persistence (`libreconta-sqlite-v1`) when OPFS is unavailable
+ *  4. `memory`: Pure `:memory:` fallback only if all persistent stores are unavailable
  */
 export class BrowserWorkspaceManager implements WorkspaceLike {
   readonly configDriver: SqliteWasmDriver;
   readonly storageMode: BrowserStorageMode;
   readonly persistent: boolean;
   private readonly companyPool = new Map<string, SqliteWasmDriver>();
+  private readonly pendingWrites = new Set<string>();
+  private readonly pendingDeletes = new Set<string>();
   private lastBackupArtifact: BrowserBackupArtifact | null = null;
+  private pendingDiskBackup: BrowserBackupArtifact | null = null;
 
   private constructor(
     private readonly sqlite3: Sqlite3Static,
+    private readonly diskBackend: NativeDiskBackend | null,
     private readonly poolUtil: SAHPoolUtil | null,
     private readonly idbStore: IdbBlobStore | null,
-    private readonly idbCache: Map<string, Uint8Array>
+    private readonly blobCache: Map<string, Uint8Array>
   ) {
-    this.storageMode = poolUtil ? "opfs" : idbStore ? "indexeddb" : "memory";
+    this.storageMode = diskBackend
+      ? "tauri-fs"
+      : poolUtil
+        ? "opfs"
+        : idbStore
+          ? "indexeddb"
+          : "memory";
     this.persistent = this.storageMode !== "memory";
 
+    const hadConfig = (this.blobCache.get("/config.db")?.byteLength ?? 0) > 0;
     this.configDriver = this.openRawDb("/config.db");
     this.configDriver.exec("PRAGMA foreign_keys = ON;");
     this.configDriver.exec(CONFIG_DB_DDL);
@@ -56,19 +80,53 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
     this.configDriver
       .query(`INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema_version', '2')`)
       .run();
+    if (hadConfig) {
+      // Schema bootstrap uses IF NOT EXISTS; only flush if actually modified or brand-new
+      this.configDriver.markClean();
+    } else {
+      this.configDriver.markDirty();
+    }
 
+    const hadFreetab = (this.blobCache.get("/freetab.db")?.byteLength ?? 0) > 0;
     const refDriver = this.openRawDb("/freetab.db");
     ensureFreetabSchema(refDriver);
-    if (!this.poolUtil && this.idbStore) {
-      this.idbCache.set("/freetab.db", refDriver.exportBytes());
+    if (!this.poolUtil) {
+      this.blobCache.set("/freetab.db", refDriver.exportBytes());
+      if (!hadFreetab) {
+        this.pendingWrites.add("/freetab.db");
+      }
     }
     refDriver.close();
   }
 
-  static async create(): Promise<BrowserWorkspaceManager> {
-    const sqlite3 = await sqlite3InitModule();
+  static async create(options?: {
+    diskBackend?: NativeDiskBackend;
+    wasmBinary?: ArrayBuffer | Uint8Array;
+  }): Promise<BrowserWorkspaceManager> {
+    const initSqlite = sqlite3InitModule as (cfg?: Record<string, unknown>) => Promise<Sqlite3Static>;
+    const sqlite3 = await initSqlite(
+      options?.wasmBinary ? { wasmBinary: options.wasmBinary } : undefined
+    );
+    const diskBackend = options?.diskBackend ?? null;
 
-    // 1. Try OPFS SAHPool (with short retries in case a fast page refresh is still releasing locks)
+    // 1. Desktop single-binary mode: load real SQLite `.db` files from OS AppData folder via Tauri
+    if (diskBackend) {
+      const blobCache = new Map<string, Uint8Array>();
+      const keys = await diskBackend.listDbs();
+      await Promise.all(
+        keys.map(async (key) => {
+          const bytes = await diskBackend.readDb(key);
+          if (bytes.byteLength > 0) {
+            blobCache.set(key, bytes);
+          }
+        })
+      );
+      const ws = new BrowserWorkspaceManager(sqlite3, diskBackend, null, null, blobCache);
+      await ws.persistIfNeeded();
+      return ws;
+    }
+
+    // 2. Static browser mode: try OPFS SAHPool (with short retries on page reload lock contention)
     let poolUtil: SAHPoolUtil | null = null;
     if (typeof sqlite3.installOpfsSAHPoolVfs === "function") {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -89,28 +147,36 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
       }
     }
 
-    // 2. If OPFS unavailable, load persisted SQLite files from IndexedDB
+    // 3. If OPFS unavailable, load persisted SQLite files from IndexedDB
     let idbStore: IdbBlobStore | null = null;
-    let idbCache = new Map<string, Uint8Array>();
+    let blobCache = new Map<string, Uint8Array>();
     if (!poolUtil) {
       idbStore = await IdbBlobStore.open();
       if (idbStore) {
         try {
-          idbCache = await idbStore.loadAll();
+          blobCache = await idbStore.loadAll();
         } catch (err) {
           console.warn("[LibreConta] Failed to load IndexedDB cache:", err);
         }
       }
     }
 
-    const ws = new BrowserWorkspaceManager(sqlite3, poolUtil, idbStore, idbCache);
+    const ws = new BrowserWorkspaceManager(sqlite3, null, poolUtil, idbStore, blobCache);
     await ws.persistIfNeeded();
     return ws;
   }
 
   private deserializeInto(db: Database, schema: string, bytes: Uint8Array): void {
     if (bytes.byteLength === 0) return;
-    const p = this.sqlite3.wasm.allocFromTypedArray(bytes);
+    // SQLite `:memory:` cannot open WAL-mode databases (header bytes 18 & 19 == 2 -> SQLITE_CANTOPEN).
+    // Normalize WAL header version bytes to rollback journal mode (1) on a copy before deserializing.
+    let buf = bytes;
+    if (buf.byteLength >= 100 && (buf[18] === 2 || buf[19] === 2)) {
+      buf = new Uint8Array(bytes);
+      buf[18] = 1;
+      buf[19] = 1;
+    }
+    const p = this.sqlite3.wasm.allocFromTypedArray(buf);
     const flags =
       this.sqlite3.capi.SQLITE_DESERIALIZE_FREEONCLOSE |
       this.sqlite3.capi.SQLITE_DESERIALIZE_RESIZEABLE;
@@ -118,8 +184,8 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
       db.pointer!,
       schema,
       p,
-      bytes.byteLength,
-      bytes.byteLength,
+      buf.byteLength,
+      buf.byteLength,
       flags
     );
     if (rc !== 0) {
@@ -132,8 +198,8 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
     if (this.poolUtil) {
       db = new this.poolUtil.OpfsSAHPoolDb(filename);
     } else {
-      db = new this.sqlite3.oo1.DB(":memory:", "ct");
-      const saved = this.idbCache.get(filename);
+      db = new this.sqlite3.oo1.DB(":memory:", "c");
+      const saved = this.blobCache.get(filename);
       if (saved && saved.byteLength > 0) {
         this.deserializeInto(db, "main", saved);
       }
@@ -141,40 +207,74 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
     return new SqliteWasmDriver(db, this.sqlite3);
   }
 
-  /** Flush open SQLite databases to IndexedDB when running in `indexeddb` persistence mode. */
+  /** Ensure a company DB file is loaded into `blobCache` on demand (in case it wasn't preloaded). */
+  async ensureCompanyLoaded(cod: string): Promise<void> {
+    if (!this.diskBackend || !cod) return;
+    const clean = cod.trim();
+    if (!clean) return;
+    const key = `/company-${clean}.db`;
+    if (this.companyPool.has(clean) || this.blobCache.has(key)) return;
+    const bytes = await this.diskBackend.readDb(key);
+    if (bytes.byteLength > 0) {
+      this.blobCache.set(key, bytes);
+    }
+  }
+
+  /** Flush only dirty SQLite databases (and pending deletes) to Tauri disk or IndexedDB. */
   async persistIfNeeded(): Promise<void> {
-    if (this.storageMode !== "indexeddb" || !this.idbStore) return;
-    const batch: Array<readonly [string, Uint8Array]> = [];
+    if (this.storageMode === "opfs" || this.storageMode === "memory") return;
 
-    const cfgBytes = this.configDriver.exportBytes();
-    this.idbCache.set("/config.db", cfgBytes);
-    batch.push(["/config.db", cfgBytes]);
+    const dirtyEntries: Array<readonly [string, Uint8Array]> = [];
 
-    let capturedRef = false;
+    if (this.configDriver.isDirty() || this.pendingWrites.has("/config.db")) {
+      const cfgBytes = this.configDriver.exportBytes();
+      this.blobCache.set("/config.db", cfgBytes);
+      dirtyEntries.push(["/config.db", cfgBytes]);
+      this.configDriver.markClean();
+      this.pendingWrites.delete("/config.db");
+    }
+
     for (const [cod, drv] of this.companyPool.entries()) {
       const key = `/company-${cod}.db`;
-      const bytes = drv.exportBytes();
-      this.idbCache.set(key, bytes);
-      batch.push([key, bytes]);
-
-      if (!capturedRef) {
-        try {
-          const refBytes = this.sqlite3.capi.sqlite3_js_db_export(drv.raw, "ref");
-          this.idbCache.set("/freetab.db", refBytes);
-          batch.push(["/freetab.db", refBytes]);
-          capturedRef = true;
-        } catch {
-          // ignore if ref not attached
-        }
+      if (drv.isDirty() || this.pendingWrites.has(key)) {
+        const bytes = drv.exportBytes();
+        this.blobCache.set(key, bytes);
+        dirtyEntries.push([key, bytes]);
+        drv.markClean();
+        this.pendingWrites.delete(key);
       }
     }
 
-    if (!capturedRef) {
-      const cachedRef = this.idbCache.get("/freetab.db");
-      if (cachedRef) batch.push(["/freetab.db", cachedRef]);
+    for (const key of Array.from(this.pendingWrites)) {
+      const cached = this.blobCache.get(key);
+      if (cached) {
+        dirtyEntries.push([key, cached]);
+      }
+      this.pendingWrites.delete(key);
     }
 
-    await this.idbStore.saveBatch(batch);
+    if (this.diskBackend) {
+      for (const delKey of Array.from(this.pendingDeletes)) {
+        await this.diskBackend.deleteDb(delKey);
+        this.pendingDeletes.delete(delKey);
+      }
+      for (const [key, bytes] of dirtyEntries) {
+        await this.diskBackend.writeDb(key, bytes);
+      }
+      return;
+    }
+
+    if (this.storageMode === "indexeddb" && this.idbStore && dirtyEntries.length > 0) {
+      await this.idbStore.saveBatch(dirtyEntries);
+    }
+  }
+
+  /** Write queued backup artifact to native disk when running in Tauri desktop mode. */
+  async flushDiskBackup(): Promise<string | null> {
+    if (!this.diskBackend || !this.pendingDiskBackup) return null;
+    const art = this.pendingDiskBackup;
+    this.pendingDiskBackup = null;
+    return await this.diskBackend.writeBackup(art.filename, art.bytes);
   }
 
   private ensureConfigColumns(): void {
@@ -205,7 +305,9 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
   }
 
   listCompanies(): CompanyRecord[] {
-    const rows = this.configDriver.query<CompanyRecord & { password_hash?: string }, []>(`SELECT * FROM firme ORDER BY cod`).all();
+    const rows = this.configDriver
+      .query<CompanyRecord & { password_hash?: string }, []>(`SELECT * FROM firme ORDER BY cod`)
+      .all();
     return rows.map(({ password_hash, ...rest }) => ({
       ...rest,
       archived: rest.archived ?? 0,
@@ -228,6 +330,7 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
 
   createCompany(input: CreateCompanyInput): CompanyRecord {
     const cod = input.cod.trim().padStart(4, "0");
+    this.pendingDeletes.delete(`/company-${cod}.db`);
     this.configDriver
       .query(
         `INSERT INTO firme (
@@ -264,8 +367,8 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
         input.is_tvai ? 1 : 0
       );
 
-    // Bootstrap schema immediately
-    this.openCompanyDriver(cod);
+    const drv = this.openCompanyDriver(cod) as SqliteWasmDriver;
+    drv.markDirty();
     return this.getCompany(cod)!;
   }
 
@@ -305,13 +408,15 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
     const existing = this.companyPool.get(cod);
     if (existing) return existing;
 
-    const drv = this.openRawDb(`/company-${cod}.db`);
+    const key = `/company-${cod}.db`;
+    const hadCompanyBytes = (this.blobCache.get(key)?.byteLength ?? 0) > 0;
+    const drv = this.openRawDb(key);
     drv.exec("PRAGMA foreign_keys = ON;");
     if (this.poolUtil) {
       drv.exec(`ATTACH DATABASE '/freetab.db' AS ref;`);
     } else {
       drv.exec(`ATTACH DATABASE ':memory:' AS ref;`);
-      const refBytes = this.idbCache.get("/freetab.db");
+      const refBytes = this.blobCache.get("/freetab.db");
       if (refBytes && refBytes.byteLength > 0) {
         this.deserializeInto(drv.raw, "ref", refBytes);
       } else {
@@ -338,7 +443,17 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
       }
     }
 
+    const userVerBefore =
+      drv.query<{ user_version: number }>(`PRAGMA user_version`).get()?.user_version ?? 0;
     runCompanyMigrations(drv);
+    const userVerAfter =
+      drv.query<{ user_version: number }>(`PRAGMA user_version`).get()?.user_version ?? 0;
+    if (hadCompanyBytes && userVerBefore === userVerAfter) {
+      drv.markClean();
+    } else {
+      drv.markDirty();
+    }
+
     this.companyPool.set(cod, drv);
     return drv;
   }
@@ -348,6 +463,10 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const filename = `company-${cod}-${stamp}.db`;
     const bytes = drv.exportBytes();
+    if (this.diskBackend) {
+      this.pendingDiskBackup = { filename, bytes };
+      return `backups/${filename}`;
+    }
     this.lastBackupArtifact = { filename, bytes };
     return `download://${filename}`;
   }
@@ -377,7 +496,10 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
       this.companyPool.delete(cod);
     }
     const res = this.configDriver.query(`DELETE FROM firme WHERE cod = ?`).run(cod);
-    this.idbCache.delete(`/company-${cod}.db`);
+    const key = `/company-${cod}.db`;
+    this.blobCache.delete(key);
+    this.pendingWrites.delete(key);
+    this.pendingDeletes.add(key);
     return { deleted: res.changes > 0 };
   }
 
@@ -390,10 +512,12 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
     }
     const srcDrv = this.openCompanyDriver(sourceCod) as SqliteWasmDriver;
     const bytes = srcDrv.exportBytes();
+    const targetKey = `/company-${cleanTarget}.db`;
     if (!this.poolUtil) {
-      this.idbCache.set(`/company-${cleanTarget}.db`, bytes);
+      this.blobCache.set(targetKey, bytes);
+      this.pendingWrites.add(targetKey);
     }
-    return this.createCompany({
+    const created = this.createCompany({
       cod: cleanTarget,
       nume: targetName.trim() || `${srcRec.nume} (Copie)`,
       cod_fiscal: srcRec.cod_fiscal,
@@ -408,6 +532,11 @@ export class BrowserWorkspaceManager implements WorkspaceLike {
       is_tva: Boolean(srcRec.is_tva),
       is_tvai: Boolean(srcRec.is_tvai),
     });
+    if (this.poolUtil) {
+      const dstDrv = this.openCompanyDriver(cleanTarget) as SqliteWasmDriver;
+      this.deserializeInto(dstDrv.raw, "main", bytes);
+    }
+    return created;
   }
 
   setCompanyPassword(cod: string, password: string): void {

@@ -19,6 +19,7 @@ export default defineConfig({
       "@libreconta/shared": resolve(__dirname, "../../packages/shared/src/index.ts"),
       "@libreconta/db/browser": resolve(__dirname, "../../packages/db/src/browser.ts"),
       "@libreconta/db": resolve(__dirname, "../../packages/db/src/browser.ts"),
+      "@libreconta/dbf-import/parser": resolve(__dirname, "../../packages/dbf-import/src/dbf-parser.ts"),
       "@libreconta/domain-master": resolve(__dirname, "../../packages/domain-master/src/index.ts"),
       "@libreconta/domain-accounting": resolve(__dirname, "../../packages/domain-accounting/src/index.ts"),
       "@libreconta/domain-inventory": resolve(__dirname, "../../packages/domain-inventory/src/index.ts"),

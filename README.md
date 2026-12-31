@@ -12,7 +12,7 @@ Native app (Tauri) run on macOS, Linux, and Windows and can also be hosted as a 
 
 Latest desktop builds (macOS ARM64/x64 `.dmg`, Windows x64 `.zip`, Linux x64 `.deb`) are available on **[GitHub Releases](https://github.com/kcsoft/libreconta/releases/latest)**.
 
-- **Windows (`.zip`):** Extract the entire `.zip` into a folder and run **`LibreConta.exe`**. You don't need to start `libreconta-server.exe` manually, but both executables must stay in the same folder.
+- **Windows (`.zip`):** Extract `LibreConta.exe` and run it directly — the desktop app is a single standalone executable with embedded SQLite (no separate server process required).
 - **macOS (`.dmg`):** The app is not signed with an Apple Developer ID certificate (ad-hoc signed). After dragging `LibreConta.app` to `/Applications`, remove the quarantine attribute in Terminal:
   ```bash
   xattr -dr com.apple.quarantine /Applications/LibreConta.app
@@ -139,14 +139,14 @@ LIBRECONTA_DATA_DIR=./data LIBRECONTA_PORT=4310 bun run dev:server
 # 2. Start the React/Vite Web UI in dev mode (http://127.0.0.1:5173)
 bun run dev:web
 
-# Or run the Tauri 2 desktop app in development mode (requires Rust/Cargo)
+# Or run the Tauri 2 desktop app in development mode (requires Rust/Cargo; no local server needed)
 bun run dev:desktop
 
-# Build the standalone macOS desktop bundle (compiles libreconta-server sidecar + React UI + Tauri 2)
+# Build the single-binary standalone desktop bundle (React UI + embedded SQLite-WASM + Tauri 2)
 bun run build:desktop
 ```
 
-The desktop wrapper lives in `apps/desktop/` and embeds the compiled `libreconta-server` sidecar binary, automatically launching it on an ephemeral localhost port (`127.0.0.1:0`) with a per-launch `LIBRECONTA_IPC_SECRET`, storing data in the OS application data directory, and shutting it down on app exit.
+The desktop app lives in `apps/desktop/` and runs as a **single self-contained executable** (no separate sidecar or TCP server). It executes `LibreContaApplication` directly in-process via a Dedicated Web Worker + SQLite-WASM, persists real `.db` files atomically in the OS application data directory (`config.db`, `freetab.db`, `companies/<cod>/company.db`), and bridges outbound ANAF/BNR/VIES HTTP, legacy SAGA `.dbf` folder imports, and SMTP directly through Tauri Rust commands.
 
 ### Static Browser Build (100% Client-Side, No Backend Server, for testing and demo purposes)
 

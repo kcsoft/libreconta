@@ -15,6 +15,7 @@
       "@libreconta/shared": ["../../packages/shared/src/index.ts"],
       "@libreconta/db/browser": ["../../packages/db/src/browser.ts"],
       "@libreconta/db": ["../../packages/db/src/browser.ts"],
+      "@libreconta/dbf-import/parser": ["../../packages/dbf-import/src/dbf-parser.ts"],
       "@libreconta/domain-master": ["../../packages/domain-master/src/index.ts"],
       "@libreconta/domain-accounting": ["../../packages/domain-accounting/src/index.ts"],
       "@libreconta/domain-inventory": ["../../packages/domain-inventory/src/index.ts"],

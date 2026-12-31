@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { checkHealth, IS_STATIC_MODE } from "./api/rpc";
+import { checkHealth, IS_STATIC_MODE, IS_TAURI, type HealthStatus } from "./api/rpc";
 import { AppShell } from "./components/AppShell";
 import type { ModuleId } from "./navigation/menu";
 import { AccountLedgerScreen } from "./screens/accounting/AccountLedgerScreen";
@@ -41,7 +41,8 @@ export function App() {
   const { user, signIn } = useSession();
   const [serverStatus, setServerStatus] = useState<"checking" | "online" | "offline">("checking");
   const [serverCompanies, setServerCompanies] = useState<number>(0);
-  const [storageMode, setStorageMode] = useState<"opfs" | "indexeddb" | "memory" | undefined>(undefined);
+  const [storageMode, setStorageMode] = useState<HealthStatus["storage"]>(undefined);
+  const [initError, setInitError] = useState<string | null>(null);
   const [username, setUsername] = useState("ADMIN");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -53,8 +54,12 @@ export function App() {
         setServerStatus("online");
         setServerCompanies(h.companies);
         setStorageMode(h.storage);
+        setInitError(null);
       })
-      .catch(() => setServerStatus("offline"));
+      .catch((err) => {
+        setServerStatus("offline");
+        setInitError(err instanceof Error ? err.message : String(err));
+      });
   }, []);
 
   async function handleLogin(e: FormEvent) {
@@ -78,20 +83,30 @@ export function App() {
             <h2 style={{ margin: 0, color: "var(--primary)" }}>LibreConta</h2>
             <span className={`badge ${serverStatus === "online" ? "badge-ok" : "badge-err"}`}>
               {serverStatus === "checking"
-                ? IS_STATIC_MODE
-                  ? "Inițializare SQLite WASM..."
-                  : "Verificare server..."
-                : serverStatus === "online"
-                  ? IS_STATIC_MODE
-                    ? `SQLite WASM · ${storageMode === "opfs" ? "OPFS" : storageMode === "indexeddb" ? "IndexedDB" : "Memorie"} (${serverCompanies} firme)`
-                    : `Server online (${serverCompanies} firme)`
+                ? IS_TAURI
+                  ? "Inițializare bază de date..."
                   : IS_STATIC_MODE
-                    ? "Eroare SQLite WASM"
-                    : "Server offline (4310)"}
+                    ? "Inițializare SQLite WASM..."
+                    : "Verificare server..."
+                : serverStatus === "online"
+                  ? IS_TAURI
+                    ? `SQLite Local (${serverCompanies} firme)`
+                    : IS_STATIC_MODE
+                      ? `SQLite WASM · ${storageMode === "opfs" ? "OPFS" : storageMode === "indexeddb" ? "IndexedDB" : "Memorie"} (${serverCompanies} firme)`
+                      : `Server online (${serverCompanies} firme)`
+                  : IS_TAURI
+                    ? "Eroare stocare locală"
+                    : IS_STATIC_MODE
+                      ? "Eroare SQLite WASM"
+                      : "Server offline (4310)"}
             </span>
           </div>
           <p style={{ margin: "0 0 16px", color: "var(--muted)" }}>
-            {IS_STATIC_MODE ? (
+            {IS_TAURI ? (
+              <>
+                Aplicație desktop cu bază de date <code>SQLite</code> integrată local (fără server extern).
+              </>
+            ) : IS_STATIC_MODE ? (
               <>
                 Mod static 100% în browser (<code>SQLite WASM + {storageMode === "opfs" ? "OPFS" : storageMode === "indexeddb" ? "IndexedDB" : "OPFS / IndexedDB"}</code>). Datele sunt salvate local în browser.
               </>
@@ -116,7 +131,11 @@ export function App() {
                 placeholder="(implicit goală pentru ADMIN)"
               />
             </label>
-            {error && <div style={{ color: "var(--danger)", fontWeight: 500 }}>{error}</div>}
+            {(error || initError) && (
+              <div style={{ color: "var(--danger)", fontWeight: 500, wordBreak: "break-word" }}>
+                {error || initError}
+              </div>
+            )}
             <button type="submit" className="btn btn-primary" disabled={busy || serverStatus !== "online"}>
               {busy ? "Autentificare..." : "Conectare"}
             </button>
