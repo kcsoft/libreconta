@@ -8,6 +8,19 @@ Native app (Tauri) run on macOS, Linux, and Windows and can also be hosted as a 
 
 ---
 
+## Download
+
+Latest desktop builds (macOS ARM64/x64 `.dmg`, Windows x64 `.zip`, Linux x64 `.deb`) are available on **[GitHub Releases](https://github.com/kcsoft/libreconta/releases/latest)**.
+
+- **Windows (`.zip`):** Extract the entire `.zip` into a folder and run **`LibreConta.exe`**. You don't need to start `libreconta-server.exe` manually, but both executables must stay in the same folder.
+- **macOS (`.dmg`):** The app is not signed with an Apple Developer ID certificate (ad-hoc signed). After dragging `LibreConta.app` to `/Applications`, remove the quarantine attribute in Terminal:
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/LibreConta.app
+  ```
+  Then open the app normally.
+
+---
+
 ## Packages
 
 | Package | Path | Description |
