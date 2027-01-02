@@ -7,6 +7,8 @@ Datele rămân 100% la tine (în baze de date SQLite locale, câte un fișier pe
 **Demo Live (fără instalare):** [https://kcsoft.github.io/libreconta/](https://kcsoft.github.io/libreconta/)  
 *English documentation: [README.en.md](README.en.md)*
 
+![image](https://github.com/user-attachments/assets/a9e238f5-b447-426e-a5c4-193861546453)
+
 ---
 
 ## Descărcare și rulare (Desktop)
